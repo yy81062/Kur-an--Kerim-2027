@@ -1,0 +1,152 @@
+name: Kuran-i Kerim APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    steps:
+      - name: Depoyu al
+        uses: actions/checkout@v6
+
+      - name: Dosyalari kontrol et
+        run: |
+          ZIP=$(ls -t *.zip *.ZIP 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "Zip aciliyor: $ZIP"
+            rm -rf _zip
+            unzip -oq "$ZIP" -d _zip
+            SRC=$(dirname "$(find _zip -name index.html -not -path "*/__MACOSX/*" | head -n 1)")
+            cp -rf "$SRC"/. .
+          else
+            echo "Zip bulunamadi, depodaki dosyalar kullanilacak"
+          fi
+          EKSIK=0
+          for f in index.html tecvit.json voice_clips.json fetch_data.py make_timings.py make_reciter.py get_ezan.py get_font.py make_icons.py patch_manifest.py package.json capacitor.config.json HafizPlayerPlugin.java HafizPlayerService.java AdhanScheduler.java AdhanReceiver.java AdhanService.java AdhanPlugin.java ReminderReceiver.java MainActivity.java hatirlat.mp3 hatirlat_2.mp3 hatirlat_3.mp3 hatirlat_4.mp3 hatirlat_5.mp3 cover.jpg icon_src.png
+          do
+            if [ ! -f "$f" ]; then
+              echo "::error::Eksik dosya: $f"
+              EKSIK=1
+            fi
+          done
+          if [ "$EKSIK" = "1" ]; then exit 1; fi
+          echo "Tum dosyalar tamam."
+
+      - name: Node kur
+        uses: actions/setup-node@v6
+        with:
+          node-version: 20
+
+      - name: Python kur
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Java kur
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Pillow kur
+        run: python3 -m pip install --upgrade pip pillow numpy
+
+      - name: Web dosyalarini hazirla ve Kuran verisini indir
+        run: |
+          mkdir -p www
+          cp -f index.html tecvit.json voice_clips.json cover.jpg www/
+          OWNER=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr 'A-Z' 'a-z')
+          REPO="${GITHUB_REPOSITORY#*/}"
+          echo "{\"voiceBase\":\"\"}" > www/config.json
+          cat www/config.json
+          python3 fetch_data.py
+
+      - name: Onceki varsayilan hafiz seslerini geri yukle
+        uses: actions/cache@v5
+        with:
+          path: www/reciter
+          key: reciter-v1-${{ github.run_id }}
+          restore-keys: |
+            reciter-v1-
+
+      - name: Varsayilan hafiz (Abu Bakr) seslerini APK'ya gom
+        continue-on-error: true
+        timeout-minutes: 65
+        run: python3 make_reciter.py
+
+      - name: Ezan sesini hazirla
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install edge-tts
+          python3 get_ezan.py
+          ls -la ezan.mp3 hatirlat.mp3 || true
+
+      - name: Onceki ayet zamanlarini geri yukle
+        uses: actions/cache@v5
+        with:
+          path: .timings_cache
+          key: timings-v1-${{ hashFiles('make_timings.py') }}-${{ github.run_id }}
+          restore-keys: |
+            timings-v1-${{ hashFiles('make_timings.py') }}-
+
+      - name: Islam Subhi ayet zamanlarini uret (sabitleme ve ayet takibi icin)
+        continue-on-error: true
+        timeout-minutes: 100
+        env:
+          TIMINGS_MAX_SEC: "4800"
+        run: python3 make_timings.py
+
+      - name: Android projesini olustur
+        run: |
+          npm install --no-audit --no-fund
+          npm install @capacitor/local-notifications@^6.0.0 --no-audit --no-fund || echo "hatirlatici eklentisi kurulamadi, onsuz devam"
+          rm -rf android
+          npx cap add android
+
+      - name: Arapca Kur'an yazi tipini hazirla (kutucuk sorununu giderir)
+        continue-on-error: true
+        run: |
+          npm install --no-save --no-audit --no-fund @fontsource/amiri-quran || echo "npm yazi tipi paketi kurulamadi, CDN denenecek"
+          python3 get_font.py
+
+      - name: Uygulama adi duzeltmesi
+        run: |
+          python3 - <<'PY'
+          import re
+          p = "android/app/src/main/res/values/strings.xml"
+          s = open(p, encoding="utf-8").read()
+          name = "Hıfz-ı Kur’an ve Ezan"
+          for k in ("app_name", "title_activity_main"):
+              s = re.sub(r'(<string name="%s">)[^<]*(</string>)' % k, lambda m: m.group(1) + name + m.group(2), s)
+          open(p, "w", encoding="utf-8").write(s)
+          print(s)
+          PY
+
+      - name: Simgeler ve acilis ekrani
+        run: python3 make_icons.py || echo "simge olusturulamadi, varsayilan simge kullanilacak"
+
+      - name: Yerel oynatici ve manifest
+        run: |
+          MA=$(find android/app/src/main/java -name MainActivity.java | head -n 1)
+          D=$(dirname "$MA")
+          echo "Java klasoru: $D"
+          mkdir -p backup
+          cp "$MA" backup/MainActivity.java
+          echo "$D" > backup/dir.txt
+          cp -f HafizPlayerPlugin.java HafizPlayerService.java AdhanScheduler.java AdhanReceiver.java AdhanService.java AdhanPlugin.java ReminderReceiver.java MainActivity.java "$D"/
+          mkdir -p android/app/src/main/res/raw
+          cp -f hatirlat.mp3 hatirlat_2.mp3 hatirlat_3.mp3 hatirl
